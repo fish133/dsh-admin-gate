@@ -185,6 +185,19 @@ t('同号能看到自己的两段', owns(ownedState, whoA, 'sAdmin') && !owns(ow
 // ---------- 状态里 sessions 表 ----------
 t('状态有 sessions 表', typeof raw.sessions === 'object' && raw.sessions !== null);
 
+// ---------- BUG修复: 迁移标记要能读回来 ----------
+t('migrate 保留 sessionsMigrated=true',
+  mod.migrate({ version: 3, sessionsMigrated: true, accounts: {}, sessions: {}, mode: 'guest' }).sessionsMigrated === true);
+t('老状态没有标记时是 false', mod.migrate({ version: 3, accounts: {}, sessions: {} }).sessionsMigrated === false);
+t('新状态自带 sessionsMigrated 字段', mod.emptyState().sessionsMigrated === false);
+
+// ---------- BUG修复: 没设密码时不把人赶去设密码页 ----------
+const inject = listeners.get('webserver/index-inject');
+const table = [];
+inject(table);
+const script = table.map((row) => row.text ?? '').join('\n');
+t('跳转脚本判断了 configured', /configured===false/.test(script), script.slice(0, 110));
+
 server.close();
 for (const [s, l, e] of R) console.log(`${s}  ${l}${e ? '  [' + e + ']' : ''}`);
 const failed = R.filter(x => x[0] === 'FAIL').length;

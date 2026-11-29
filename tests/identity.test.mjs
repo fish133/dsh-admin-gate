@@ -15,6 +15,7 @@ const t = (label, ok, extra = '') => R.push([ok ? 'PASS' : 'FAIL', label, String
 
 // ---------------------------------------------------------------- 假服务
 const peers = new Set();
+const createdPeers = [];
 const makePeer = (options) => {
   const peer = {
     principal: options.principal,
@@ -24,6 +25,7 @@ const makePeer = (options) => {
     dispose() { peer.disposed = true; peers.delete(peer); return Promise.resolve(); },
   };
   peers.add(peer);
+  createdPeers.push(peer);
   return peer;
 };
 
@@ -77,6 +79,10 @@ const sessionController = {
     sessionCalls.push(['prompt', request.sessionId]);
     return Promise.resolve({ accepted: true });
   },
+  // 宿主真实存在、v1.3 归属名单漏掉的三个 unary 端点（都吃 sessionId）
+  events() { return Promise.resolve({ items: ['SECRET-HISTORY'] }); },
+  state() { return Promise.resolve({ status: 'SECRET-STATE' }); },
+  wait() { return Promise.resolve({ output: 'SECRET-OUTPUT' }); },
   // 全站投影基线流：一次把**所有**会话的 projections 推过来
   async *control() {
     yield { type: 'baseline', value: { projections: {
@@ -326,6 +332,35 @@ t('访客的 control 基线里没有别人的会话',
 t('访客的 control 投影帧被丢掉',
   guestFrames.filter((f) => f?.type === 'projection').length === 0,
   JSON.stringify(guestFrames.map((f) => f?.type)));
+
+// ---------- 回归：归属检查不能靠方法名名单 ----------
+// v1.3 只包了 page/follow/projections/...，漏掉 events/state/wait，
+// 于是管理员乙能读甲的历史、state 和 wait 输出。现在改成包所有方法。
+const asAdminA = (method, args) => call('/api/session', {
+  method: 'POST',
+  headers: { cookie: adminCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ method, args }),
+});
+r = await asAdminA('create', {});
+const adminSession = r.body.value?.sessionId;
+t('甲开了一段对话', typeof adminSession === 'string', adminSession);
+
+for (const method of ['events', 'state', 'wait']) {
+  r = await asSecond(method, { sessionId: adminSession });
+  t(`乙读不到甲的 ${method}`, r.body.ok === false && /不属于当前账号/.test(r.body.error), r.body.error);
+  r = await asGuest(method, { sessionId: adminSession });
+  t(`访客读不到甲的 ${method}`, r.body.ok === false, r.body.error);
+  r = await asAdminA(method, { sessionId: adminSession });
+  t(`甲自己读得到 ${method}`, r.body.ok === true, JSON.stringify(r.body).slice(0, 40));
+}
+
+// ---------- 回归：登出要真的回收 Peer ----------
+const disposedBefore = createdPeers.filter((p) => p.disposed).length;
+r = await post('/admin-gate/api/logout', {}, guestCookie);
+t('访客能登出', r.status === 200);
+const disposedAfter = createdPeers.filter((p) => p.disposed).length;
+t('登出后访客的 Peer 被回收（不只是删 cookie）', disposedAfter > disposedBefore,
+  `${disposedBefore} -> ${disposedAfter}`);
 
 r = await call('/api/session', {
   method: 'POST',

@@ -136,6 +136,18 @@ function identityKey(who) {
   return who.kind === 'guest' ? 'guest' : `acct:${who.accountId ?? 'unknown'}`;
 }
 
+/**
+ * 闸门会话条目（mode: admin / guest）-> 身份。
+ *
+ * 条目的字段是 `mode`，身份要的是 `kind` —— 两套词不能混用，混用的下场就是
+ * 访客被当成"没有账号的管理员"，而这正是要杜绝的那种混淆。
+ */
+function identityOfSession(entry) {
+  return entry.mode === 'guest'
+    ? { kind: 'guest' }
+    : { kind: 'admin', accountId: entry.accountId, accountName: entry.accountName };
+}
+
 /** 从一次调用的参数里把 sessionId 抠出来（会话方法的参数只有两种形状）。 */
 function sessionIdOf(request) {
   if (request === null || typeof request !== 'object') return undefined;
@@ -170,6 +182,8 @@ function emptyState() {
     accounts: {},
     // 会话归属：sessionId -> 身份键（acct:<账号id>）。闸门在里面判「这段对话是谁的」。
     sessions: {},
+    // 一次性归属迁移是否跑过。必须能**读回来**，否则每次启动都重跑一遍。
+    sessionsMigrated: false,
     guest: {
       endpoints: [...DEFAULT_GUEST_ENDPOINTS],
       tools: [...DEFAULT_GUEST_TOOLS],
@@ -216,12 +230,16 @@ function migrate(parsed) {
 
   const mode = MODES.includes(parsed?.mode) ? parsed.mode : 'admin-only';
   const customized = parsed?.guest?.customized === true;
+  // 老状态里没有这个字段就是没迁过；有就必须原样带回去，否则
+  // ensureSessionOwners 每次启动都会重跑（全量扫会话 + 重写状态文件）。
+  const sessionsMigrated = parsed?.sessionsMigrated === true;
 
   return {
     version: STATE_VERSION,
     mode,
     accounts,
     sessions,
+    sessionsMigrated,
     guest: {
       endpoints: customized && Array.isArray(parsed?.guest?.endpoints)
         ? parsed.guest.endpoints
@@ -764,12 +782,13 @@ export function apply(ctx) {
     return next;
   };
 
-  /** 闸门是否已启用（= 有账号 且 模式不是 open）。 */
-  const gateActive = async () => {
-    const state = await readState();
-    if (state.mode === 'open') return false;
-    return hasAccounts(state);
-  };
+  /**
+   * 身份回收钩子：登出 / 删账号 / 关掉访客入口时，把对应的 Peer 收掉。
+   * 真正的 Peer 表在下面 connection 那节才建，所以这里先留一个可替换的空实现；
+   * 装不上身份层时它保持 no-op（本来也就没有 Peer 要收）。
+   * @type {(key: string) => void}
+   */
+  let releaseIdentity = () => {};
 
   // 启动时先读一遍，让状态就位。
   readState(true).catch(() => {});
@@ -984,7 +1003,9 @@ export function apply(ctx) {
 
     if (path === `${ROUTE}/api/logout`) {
       const token = readCookie(req, COOKIE);
+      const entry = token === undefined ? undefined : sessions.get(token);
       if (token !== undefined) sessions.delete(token);
+      if (entry !== undefined) releaseIdentity(identityKey(identityOfSession(entry)));
       return sendJson(res, 200, { ok: true }, { 'set-cookie': clearCookieHeader() });
     }
 
@@ -1003,8 +1024,10 @@ export function apply(ctx) {
       if (!MODES.includes(body.mode)) return sendJson(res, 400, { ok: false, error: '未知模式' });
       const next = await writeState({ ...state, mode: body.mode });
       // 关掉访客入口时，把已经在场的访客踢出去，免得他们挂着旧 cookie 继续用。
+      // 连 Peer 一起收：只删 cookie 的话，已经挂上的流还会继续往外推。
       if (body.mode !== 'guest') {
         for (const [token, entry] of sessions) if (entry.mode === 'guest') sessions.delete(token);
+        releaseIdentity('guest');
       }
       return sendJson(res, 200, { ok: true, mode: next.mode });
     }
@@ -1034,8 +1057,9 @@ export function apply(ctx) {
       const accounts = { ...state.accounts };
       delete accounts[id];
       await writeState({ ...state, accounts });
-      // 这个账号签出去的会话一并作废
+      // 这个账号签出去的会话一并作废，身份 Peer 也收掉
       for (const [token, entry] of sessions) if (entry.accountId === id) sessions.delete(token);
+      releaseIdentity(`acct:${id}`);
       return sendJson(res, 200, { ok: true });
     }
 
@@ -1058,9 +1082,11 @@ export function apply(ctx) {
         accounts: { ...state.accounts, [gate.accountId]: { ...account, ...hashPassword(next) } },
       });
       // 改完密码把**别的**会话踢掉：只留当前这个。访客不动——他们本来就免密。
+      // 只踢同一个账号的：以前是把所有管理员的会话一起清掉，等于甲改密码顺手
+      // 把乙也登出了。
       const mine = readCookie(req, COOKIE);
       for (const [token, entry] of sessions) {
-        if (token !== mine && entry.mode === 'admin') sessions.delete(token);
+        if (token !== mine && entry.mode === 'admin' && entry.accountId === gate.accountId) sessions.delete(token);
       }
       return sendJson(res, 200, { ok: true });
     }
@@ -1141,21 +1167,22 @@ export function apply(ctx) {
     const state = await readState(true);
     if (state.sessionsMigrated === true) return;
     const sessionQuery = ctx.get('sessionQuery');
+    // 没有这个服务就**不能**写迁移标记：写了等于「迁完了但一条都没迁」，
+    // 老对话永远认不回来（v1.3 时标记根本读不回来，反而靠重跑蒙对了）。
+    if (sessionQuery === undefined || typeof sessionQuery.listSessions !== 'function') return;
     const first = Object.entries(state.accounts ?? {})
       .sort((a, b) => (Number(a[1]?.createdAt) || 0) - (Number(b[1]?.createdAt) || 0))[0];
     if (first === undefined) return;
-    let records = [];
-    if (sessionQuery !== undefined && typeof sessionQuery.listSessions === 'function') {
-      try {
-        records = await sessionQuery.listSessions();
-      } catch {
-        return; // 读不出来就下次再说，别把迁移标记写死。
-      }
+    let records;
+    try {
+      records = await sessionQuery.listSessions();
+    } catch {
+      return; // 读不出来就下次再说，别把迁移标记写死。
     }
     const sessionsOwned = { ...(state.sessions ?? {}) };
     const owner = `acct:${first[0]}`;
     let added = 0;
-    for (const record of records) {
+    for (const record of records ?? []) {
       const id = record?.header?.id;
       if (typeof id !== 'string' || id === '') continue;
       if (sessionsOwned[id] !== undefined) continue;
@@ -1168,8 +1195,14 @@ export function apply(ctx) {
     }
   };
 
-  // 状态就位之后把老对话的归属补上（一次性）。
+  // 状态就位之后把老对话的归属补上（一次性）。sessionQuery 可能晚到：
+  // 早到就立刻跑，晚到就等它出现（等不到也不写死标记，下次启动再试）。
   Promise.resolve().then(ensureSessionOwners).catch(() => {});
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sessionQuery'], () => {
+      void ensureSessionOwners().catch(() => {});
+    });
+  }
 
   // ---- 5. 身份：闸门自己说了算 ----------------------------------------
   //
@@ -1233,6 +1266,10 @@ export function apply(ctx) {
       Promise.resolve(peer.dispose()).catch(() => {});
     };
 
+    // 让闸门路由能在登出 / 删账号 / 关访客入口时真的回收 Peer（以前只在插件
+    // 卸载时回收，注释说的「登出就收掉」是空头支票）。
+    releaseIdentity = (key) => dropPeer(key);
+
     const gateIsOn = () => cached !== null && cached !== undefined && cached.mode !== 'open' && hasAccounts(cached);
 
     /**
@@ -1241,9 +1278,7 @@ export function apply(ctx) {
      * 条目的字段是 `mode`（admin / guest），身份要的是 `kind` —— 两套词不能混用，
      * 混用的下场就是访客被当成"没有账号的管理员"，而这正是要杜绝的那种混淆。
      */
-    const identityOfGate = (gate) => (gate.mode === 'guest'
-      ? { kind: 'guest' }
-      : { kind: 'admin', accountId: gate.accountId, accountName: gate.accountName });
+    const identityOfGate = identityOfSession;
 
     const patchedAdmit = function admit(req) {
       if (!gateIsOn()) return originalAdmit.call(this, req);
@@ -1386,12 +1421,14 @@ export function apply(ctx) {
     // 在 connection 上踩过一次，今天又在它身上踩了一次 —— 同一个坑，不同的服务。
     // 所以这里不再"取一次"，而是等它出现；真的一直不来就喊出来。
     const installOwnership = (sessionController) => {
+      // 特判的四个：list/search 筛返回值、control 筛帧、create 认领归属。
+      // 其余**所有**方法一律按参数里的 sessionId 判归属，不再写死名单 ——
+      // v1.3 的名单漏了宿主真实存在的 events / state / wait（都吃 sessionId），
+      // 于是管理员乙能读甲的历史、state 和 wait 输出；名单里的
+      // liveProjections / inspect 反而是不存在的。按名字抄名单，等于把
+      // 宿主升级当成运气，这次就是运气用完了。
+      const special = new Set(['list', 'search', 'control', 'create']);
       const filtered = ['list', 'search'];
-      const owned = [
-        'page', 'follow', 'projections', 'liveProjections', 'prompt',
-        'attachment', 'updateQueue', 'cancel', 'rename', 'fork',
-        'selectModel', 'inspect',
-      ];
       const originals = new Map();
 
       for (const name of filtered) {
@@ -1419,7 +1456,7 @@ export function apply(ctx) {
       }
 
       // `control` 是**全站**的投影基线流，一次把所有会话的 projections 都推过来
-      // （标题、模型选择、工作量……），不是按 sessionId 取。它不在 owned 列表里，
+      // （标题、模型选择、工作量……），不是按 sessionId 取。它不在通用包装里，
       // 也不该按 sessionId 判 —— 得按「这个人能看哪些 session」把帧里的键筛掉。
       //
       // 为什么非补不可：Harness 自己的 allows() 对 owner principal 一律放行，而
@@ -1459,7 +1496,24 @@ export function apply(ctx) {
         };
       }
 
-      for (const name of owned) {
+      // 把服务上**所有**函数属性包一层（原型链一起走），按参数里的 sessionId
+      // 判归属。Cordis 的话本不会出现不可枚举方法，但 descriptor.value 的读法
+      // 保证不会顺手触发 getter。
+      const methodNames = (service) => {
+        const names = new Set();
+        for (let object = service; object !== null && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
+          for (const key of Object.getOwnPropertyNames(object)) {
+            if (key === 'constructor') continue;
+            const descriptor = Object.getOwnPropertyDescriptor(object, key);
+            if (descriptor === undefined || typeof descriptor.value !== 'function') continue;
+            names.add(key);
+          }
+        }
+        return names;
+      };
+
+      for (const name of methodNames(sessionController)) {
+        if (special.has(name)) continue;
         const original = sessionController[name];
         if (typeof original !== 'function') continue;
         originals.set(name, original);
@@ -1467,7 +1521,10 @@ export function apply(ctx) {
           const who = identityOfPeer(this.ctx?.invocation?.peer);
           if (who === undefined) return Reflect.apply(original, this, args);
           const verdict = ownershipGuard(who, name, args);
-          if (verdict !== undefined) return name === 'follow' ? (async function* () { throw verdict; })() : Promise.reject(verdict);
+          // 同步抛：unary 走 invokeRpc、stream 走 openStream，两条路径都把同步
+          // 异常转成失败返回；以前只给 follow 套了 rejected generator，其余流
+          // 方法（observeEvent 等）和 unary 都靠名单，现在不用了。
+          if (verdict !== undefined) throw verdict;
           return Reflect.apply(original, this, args);
         };
       }
@@ -1530,7 +1587,9 @@ export function apply(ctx) {
     table.push({
       kind: 'script',
       placement: 'head',
-      text: `(function(){try{fetch('${ROUTE}/api/state',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(s){if(s.gateMode==='open')return;if(!s.entered)location.replace('${ROUTE}')}).catch(function(){})}catch(e){}})();`,
+      // `configured === false` == 还没设过密码，此时闸门按设计未启用，不能把
+      // 页面赶去设密码页 —— 否则刚装好插件就被迫先配密码，和「没设密码 = 一切照旧」矛盾。
+      text: `(function(){try{fetch('${ROUTE}/api/state',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(s){if(s.gateMode==='open'||s.configured===false)return;if(!s.entered)location.replace('${ROUTE}')}).catch(function(){})}catch(e){}})();`,
     });
   });
 
