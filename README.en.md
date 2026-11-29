@@ -52,7 +52,7 @@ on a stale cookie.
    and lets you in.
 2. Afterwards `/` redirects to `/admin-gate` on every visit.
 3. From the gate page, or the "Admin Gate" section in Web settings, you can:
-   - change the password (other admin sessions get dropped)
+   - change the password (only the current account's other sessions are dropped)
    - add or remove admin accounts
    - switch modes
    - edit the guest allowlist
@@ -136,6 +136,17 @@ files? Add `read`. Both are explicit choices.
 
 ## Changelog
 
+### v1.3.1
+- Ownership wrapping now covers every `sessionController` method instead of a
+  hard-coded list; this restores `events` / `state` / `wait` (all take sessionId)
+  that v1.3 missed, so other accounts and guests can no longer read another session's
+  history events, state, and wait output
+- Logout now releases the matching Peer instead of only deleting the cookie, so no
+  identity entry lingers in the connection map
+- Password change drops only the current account's other sessions; it used to clear
+  every admin session, so changing admin A's password would sign admin B out too
+- New regression cases: gate 47 → 51, identity 38 → 50
+
 ### v1.3.0
 - Security fix: the gate routes were mounted with `webServer.register`, which **skips
   DSH's Host / Origin admission** — effectively open to any web page. Since
@@ -205,7 +216,7 @@ files? Add `read`. Both are explicit choices.
 | 7 | No login failure limit | Passwords could be brute-forced |
 | 8 | State file written non-atomically | A power loss left half a JSON behind |
 
-### v1.2.0 / v1.2.1 / v1.2.2 / v1.3.0
+### v1.2.0 / v1.2.1 / v1.2.2 / v1.3.0 / v1.3.1
 
 | # | Problem | Impact |
 |---|---|---|
@@ -217,6 +228,9 @@ files? Add `read`. Both are explicit choices.
 | 14 | The `session/control` site-wide projection stream had no ownership filter | Once the allowlist opened up `session/*`, every account's conversation titles leaked |
 | 15 | `sessionController` was not mounted yet at startup, so the ownership layer was skipped entirely | After a restart a guest could read every admin conversation while `/` returned 200 |
 | 16 | Gate routes skipped DSH's Host / Origin admission | Any web page could call `/admin-gate/api/*` cross-site, including the unauthenticated login |
+| 17 | Ownership wrapping followed a hard-coded list that missed `events` / `state` / `wait` | Another account or guest could read another session's history events, state, and wait output |
+| 18 | Logout deleted only the cookie and did not release the Peer | The Peer identity lingered in the connection map after sign-out |
+| 19 | Password change cleared every admin session | Changing admin A's password signed admin B out as well; now only the same account's sessions are dropped |
 
 ## Known limits
 
@@ -231,8 +245,8 @@ files? Add `read`. Both are explicit choices.
 ## Tests
 
 ```bash
-node tests/gate.test.mjs      # 47 cases: the gate, accounts, modes, allowlists, migration
-node tests/identity.test.mjs  # 38 cases: identity issuance, ownership isolation, separation
+node tests/gate.test.mjs      # 51 cases: the gate, accounts, modes, allowlists, migration
+node tests/identity.test.mjs  # 50 cases: identity issuance, ownership isolation, separation
 ```
 
 Run both. `gate.test.mjs` has no `connection` or `sessionController`, so the identity and

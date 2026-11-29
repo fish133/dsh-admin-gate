@@ -49,7 +49,7 @@ pnpm add link:/path/to/dsh-admin-gate
 1. 第一次访问 `/admin-gate`，页面提示设置管理员密码（至少 4 位），输入后即进入
 2. 之后每次进 Harness：`/` 会自动跳到 `/admin-gate`
 3. 在闸门页，或 Web 设置页的「管理员密码」分区里：
-   - 改密码（改完会把别处的管理员会话踢掉）
+   - 改密码（只踢当前账号的其他会话）
    - 加减管理员账号
    - 切模式
    - 调访客名单
@@ -125,6 +125,14 @@ pnpm add link:/path/to/dsh-admin-gate
 
 ## 更新历史
 
+### v1.3.1
+- 归属包装从写死的方法名单改为覆盖 `sessionController` 全部方法；补上 v1.3 名单漏掉的
+  `events` / `state` / `wait`（都吃 sessionId），其他账号和访客不再能读到别人会话的
+  历史事件、state 与 wait 输出
+- 登出时回收对应 Peer，不再只删 cookie，身份映射不留残留
+- 改密码只踢同一个账号的其他会话；以前会清空所有管理员会话，等于甲改密码顺手把乙登出
+- 新增对应回归用例：gate 47 → 51，identity 38 → 50
+
 ### v1.3.0
 - 修（安全）：闸门路由用的是 `webServer.register`，**不经过 DSH 的 Host / Origin 准入**，
   等于对任意网页开放。`/admin-gate/api/login` 免鉴权，被跨站调用就能让别人替受害者
@@ -185,7 +193,7 @@ pnpm add link:/path/to/dsh-admin-gate
 | 7 | 登录没有失败限制 | 可以暴力猜密码 |
 | 8 | 状态文件非原子写 | 写到一半断电会留下半个 json |
 
-### v1.2.0 / v1.2.1 / v1.2.2 / v1.3.0
+### v1.2.0 / v1.2.1 / v1.2.2 / v1.3.0 / v1.3.1
 
 | # | 问题 | 影响 |
 |---|---|---|
@@ -197,6 +205,9 @@ pnpm add link:/path/to/dsh-admin-gate
 | 14 | `session/control` 全站投影流没做归属过滤 | 白名单一旦放行 `session/*`，所有账号的会话标题都会漏出去 |
 | 15 | `sessionController` 在启动早期尚未挂载，归属层整段被跳过 | 重启后访客能读到管理员全部对话，而 `/` 返回 200 毫无异常 |
 | 16 | 闸门路由不过 DSH 的 Host / Origin 准入 | 任意网页可跨站调用 `/admin-gate/api/*`，包括免鉴权的 login |
+| 17 | 归属包装只按写死名单，漏掉 `events` / `state` / `wait` | 其他账号或访客能读到别人会话的历史事件、state 与 wait 输出 |
+| 18 | 登出只删 cookie，没有回收 Peer 身份 | Peer 身份残留在连接映射中，未随登出释放 |
+| 19 | 改密码清空所有管理员会话 | 甲改密码会误把管理员乙一并登出；现在只踢同账号会话 |
 
 ## 已知边界
 
@@ -209,8 +220,8 @@ pnpm add link:/path/to/dsh-admin-gate
 ## 测试
 
 ```bash
-node tests/gate.test.mjs      # 47 条：闸门、多账号、模式、白名单、状态迁移
-node tests/identity.test.mjs  # 38 条：身份签发、会话归属隔离、多账号对话独立
+node tests/gate.test.mjs      # 51 条：闸门、多账号、模式、白名单、状态迁移
+node tests/identity.test.mjs  # 50 条：身份签发、会话归属隔离、多账号对话独立
 ```
 
 两个都要跑。`gate.test.mjs` 里没有 `connection` / `sessionController`，所以身份与
