@@ -142,13 +142,17 @@ files? Add `read`. Both are explicit choices.
 ## Changelog
 
 ### v1.3.2
-- Security fix: **the default guest allowlist no longer contains owner-only endpoints**.
-  v1.3.1 shipped `workspaceFiles/read|readBytes|list|stat|changes` (the service docs say
-  files outside the workspace are allowed → a guest could read arbitrary files like
-  `~/.dsh/.credentials.yaml`), `schedule/list` (every host task + its prompt text),
-  `job/list|follow`, `fileReferences/list`, `messageFeedback/list`, `account/getState`,
-  `pluginManager/*`, `agentPresets/*` and `cotTranslation/translate`. All removed; add
-  them back yourself if needed.
+- Security fix: **the default guest allowlist dropped the owner-only endpoints that leak
+  content**. v1.3.1 shipped `workspaceFiles/read|readBytes|list|stat|changes` (the service
+  docs say files outside the workspace are allowed → a guest could read arbitrary files
+  like `~/.dsh/.credentials.yaml`), `schedule/list` (every host task + its prompt text),
+  `job/list|follow`, `fileReferences/list`, `messageFeedback/list`, `account/getState`
+  and `cotTranslation/translate`. All removed; add them back yourself if needed.
+  The read-only metadata endpoints needed for the page to start (`agentPresets/list|read`,
+  `pluginManager/listBundles|listPlugins|registries`, `pluginInventory/list`,
+  `settings/describe`, `cotTranslation/limits`) stay — also owner-only per the host
+  access table, but they return metadata only, no session content or files; removing
+  them breaks the guest page.
 - Fix: sessions created by `fork` were never claimed — after a guest forked their own
   conversation the new id was ownerless (visible to admins, invisible to the guest who
   forked it). `fork` now claims its child session to the caller, and still checks the

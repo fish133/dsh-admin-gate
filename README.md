@@ -130,12 +130,14 @@ pnpm add link:/path/to/dsh-admin-gate
 ## 更新历史
 
 ### v1.3.2
-- 修（安全）：**默认访客名单不再包含 owner-only 端点**。v1.3.1 默认放行的
+- 修（安全）：**默认访客名单删掉了会泄露内容的 owner-only 端点**。v1.3.1 默认放行的
   `workspaceFiles/read|readBytes|list|stat|changes`（该服务文档写明"工作区外也允许读"
   → 访客能读 `~/.dsh/.credentials.yaml` 这类任意文件）、`schedule/list`（全站定时任务 +
   prompt 正文）、`job/list|follow`（作业输出）、`fileReferences/list`、`messageFeedback/list`、
-  `account/getState`、`pluginManager/*`、`agentPresets/*`、`cotTranslation/translate` 等
-  都被拿掉了；需要就由主人在访客名单里显式加。
+  `account/getState`、`cotTranslation/translate` 都被拿掉了；需要就由主人在访客名单里显式加。
+  页面启动要用的只读元数据端点（`agentPresets/list|read`、`pluginManager/listBundles|listPlugins|registries`、
+  `pluginInventory/list`、`settings/describe`、`cotTranslation/limits`）保留 —— 它们在宿主权限表里
+  也是 owner-only，但只回元数据、不含会话内容/文件，删了访客页面会起不来。
 - 修：`fork` 出来的子会话没有被认领归属 —— 访客 fork 自己的对话后新 id 变"无主"，
   访客自己读不到（无主=只有管理员可见），管理员反而能看见。现在 fork 返回的
   sessionId 认领到 fork 它的身份名下，源对话也照常判归属。
