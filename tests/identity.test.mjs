@@ -79,6 +79,10 @@ const sessionController = {
     sessionCalls.push(['prompt', request.sessionId]);
     return Promise.resolve({ accepted: true });
   },
+  fork(request) {
+    sessionCalls.push(['fork', request.sessionId]);
+    return Promise.resolve({ sessionId: `fork-${sessionCalls.length}` });
+  },
   // 宿主真实存在、v1.3 归属名单漏掉的三个 unary 端点（都吃 sessionId）
   events() { return Promise.resolve({ items: ['SECRET-HISTORY'] }); },
   state() { return Promise.resolve({ status: 'SECRET-STATE' }); },
@@ -93,6 +97,62 @@ const sessionController = {
   },
 };
 
+/** 假额外服务：都吃 sessionId，返回固定的"别人的秘密"。 */
+const extraServices = {
+  sessionSkillCatalog: { list(req) { return Promise.resolve({ skills: [{ name: 'SECRET-SKILL' }] }); } },
+  sessionFileReferences: { list(agent) { return Promise.resolve(['SECRET-REF']); } },
+  messageFeedback: { list(req) { return Promise.resolve({ items: ['SECRET-FEEDBACK'] }); } },
+  workspaceFiles: {
+    read(scope) { return Promise.resolve({ text: 'SECRET-FILE' }); },
+    readBytes(scope) { return Promise.resolve({ data: 'U0VDUkVU' }); },
+    stat(scope) { return Promise.resolve({ bytes: 1 }); },
+    list(scope) { return Promise.resolve({ entries: ['SECRET'] }); },
+    changes(scope) { return Promise.resolve({}); },
+  },
+};
+const extraCalls = [];
+for (const [svcName, svc] of Object.entries(extraServices)) {
+  for (const [method, fn] of Object.entries(svc)) {
+    svc[method] = (...args) => { extraCalls.push([svcName, method]); return fn(...args); };
+  }
+}
+
+/**
+ * 假 typertGateway：`workspace/follow` 返回全站工作区基线（模拟宿主对 owner
+ * principal 全放行 → 不筛）。插件应当把别人会话/别人的工作区筛掉。
+ */
+let guestSessionIdForStub = '';
+const gatewayStub = {
+  async openWireStream(endpoint) {
+    if (endpoint !== 'workspace/follow') {
+      return (async function* () { yield 'opened'; })();
+    }
+    return (async function* () {
+      yield {
+        type: 'baseline',
+        value: {
+          items: [
+            { workspaceId: 'w-mine', path: '/mine', sessionIds: ['s-admin', guestSessionIdForStub], archivedSessionIds: [], pinnedSessionIds: [] },
+            { workspaceId: 'w-secret', path: '/secret', sessionIds: ['s-admin'], archivedSessionIds: [], pinnedSessionIds: [] },
+          ],
+          archivedSessionIds: ['s-admin'],
+          pinnedSessionIds: [guestSessionIdForStub],
+        },
+      };
+      yield { type: 'upsert', workspace: { workspaceId: 'w-secret', path: '/secret', sessionIds: ['s-admin'], archivedSessionIds: [], pinnedSessionIds: [] } };
+      yield { type: 'upsert', workspace: { workspaceId: 'w-mine', path: '/mine', sessionIds: ['s-admin', guestSessionIdForStub], archivedSessionIds: [], pinnedSessionIds: [] } };
+      yield { type: 'replace', value: { items: [
+        { workspaceId: 'w-mine', path: '/mine', sessionIds: ['s-admin', guestSessionIdForStub], archivedSessionIds: [], pinnedSessionIds: [] },
+      ], archivedSessionIds: [], pinnedSessionIds: [] } };
+      yield { type: 'remove', workspaceId: 'w-secret' };
+      yield { type: 'order', workspaceIds: ['w-secret', 'w-mine'] };
+      yield { type: 'archived', archivedSessionIds: ['s-admin', guestSessionIdForStub] };
+      yield { type: 'pinned', pinnedSessionIds: ['s-admin', guestSessionIdForStub] };
+    })();
+  },
+};
+
+let lastPeer;
 const listeners = new Map();
 const routes = [];
 const ctx = {
@@ -101,6 +161,8 @@ const ctx = {
   get(key) {
     if (key === 'connection') return connection;
     if (key === 'sessionController') return sessionController;
+    if (key === 'typertGateway') return gatewayStub;
+    if (extraServices[key] !== undefined) return extraServices[key];
     return undefined;
   },
   // Cordis 的等依赖入口：服务已在就直接回调，否则等服务出现。
@@ -126,18 +188,36 @@ const server = createServer(async (req, res) => {
   // 模拟 /api：先过 Connection.admit（闸门已包过它），再过 connection/request
   const admission = connection.admit(req);
   if ('rejection' in admission) { res.writeHead(admission.rejection); res.end('unauthorized'); return; }
+  lastPeer = admission.peer;
   const guard = listeners.get('connection/request');
   if (guard) {
     let passed = false;
     await guard(req, res, async () => { passed = true; });
     if (!passed) return;
   }
-  // 走到这里就是"身份已定"，把它当作一次会话调用
+  // 走到这里就是"身份已定"，把它当作一次调用
   const body = await new Promise((resolve) => {
     let raw = '';
     req.on('data', (c) => { raw += c; });
     req.on('end', () => resolve(raw ? JSON.parse(raw) : {}));
   });
+  const pathname = new URL(req.url, 'http://x').pathname;
+  const extraMatch = pathname.match(/^\/api\/([A-Za-z]+)\/([A-Za-z]+)$/);
+  const extraNamespace = { skills: 'sessionSkillCatalog', fileReferences: 'sessionFileReferences' };
+  const extraSvc = extraMatch ? extraServices[extraNamespace[extraMatch[1]] ?? extraMatch[1]] : undefined;
+  if (extraSvc !== undefined) {
+    const receiver = Object.create(extraSvc);
+    receiver.ctx = { invocation: { peer: admission.peer } };
+    try {
+      const value = await receiver[extraMatch[2]](body.args?.request ?? body.args);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, value }));
+    } catch (e) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+    return;
+  }
   const out = await dispatch(admission.peer, body);
   res.writeHead(200, { 'content-type': 'application/json' });
   res.end(JSON.stringify(out));
@@ -238,6 +318,7 @@ r = await asGuest('create', {});
 t('访客能开自己的对话', r.body.ok === true, JSON.stringify(r.body).slice(0, 60));
 
 const guestSession = r.body.value?.sessionId;
+guestSessionIdForStub = guestSession;
 r = await asGuest('projections', { sessionId: guestSession });
 t('访客能读自己刚开的对话', r.body.ok === true, JSON.stringify(r.body).slice(0, 80));
 
@@ -298,6 +379,109 @@ t('乙能读自己开的对话', r.body.ok === true, JSON.stringify(r.body).slic
 r = await asGuest('projections', { sessionId: secondSession });
 t('访客读不到乙的对话', r.body.ok === false, r.body.error);
 
+
+// ---------- 回归：fork 出来的子会话也要认领归属 ----------
+// v1.3.1 只给 create 认领；fork 出的新 id 成了无主：访客自己读不到（无主=管理员可见），
+// 管理员反而能看见。现在 fork 返回的 sessionId 认领到操作者名下。
+let forkRes = await asGuest('fork', { sessionId: guestSession });
+t('访客能 fork 自己的对话', forkRes.body.ok === true, JSON.stringify(forkRes.body).slice(0, 60));
+const forkedByGuest = forkRes.body.value?.sessionId;
+r = await asGuest('projections', { sessionId: forkedByGuest });
+t('访客读得到自己 fork 出的对话', r.body.ok === true, JSON.stringify(r.body).slice(0, 60));
+r = await asNoOne('projections', { sessionId: forkedByGuest });
+t('管理员读不到访客 fork 出的对话', r.body.ok === false && /不属于当前账号/.test(r.body.error), r.body.error);
+r = await asSecond('projections', { sessionId: forkedByGuest });
+t('别的管理员也读不到访客 fork 出的对话', r.body.ok === false, r.body.error);
+r = await asGuest('fork', { sessionId: 's-admin' });
+t('访客 fork 不了管理员的对话', r.body.ok === false && /访客/.test(r.body.error), r.body.error);
+
+// ---------- 回归：吃 sessionId 的其它服务也按归属拦 ----------
+// v1.3.1 只包了 sessionController；skills/list 等服务吃 sessionId 却不判归属。
+// 先把这些端点显式加进访客名单（等于主人想给访客这些能力），再验归属层。
+r = await post('/admin-gate/api/policy', {
+  endpoints: ['session', 'skills/list', 'workspaceFiles/read', 'workspaceFiles/stat',
+    'fileReferences/list', 'messageFeedback/list', 'workspace/follow'],
+  tools: [],
+}, adminCookie);
+t('主人把额外端点加进访客名单', r.status === 200);
+
+let extra = await call('/api/skills/list', {
+  method: 'POST',
+  headers: { cookie: guestCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ args: { request: { sessionId: 's-admin' } } }),
+});
+t('访客用别人的 sessionId 读不了 skills', extra.body?.ok === false && /访客/.test(extra.body?.error ?? ''),
+  JSON.stringify(extra.body).slice(0, 70));
+extra = await call('/api/workspaceFiles/read', {
+  method: 'POST',
+  headers: { cookie: guestCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ args: { workspaceFileScopeId: 's-admin', path: '/etc/passwd' } }),
+});
+t('访客用别人的 session 读不了 workspaceFiles', extra.body?.ok === false && /访客/.test(extra.body?.error ?? ''),
+  JSON.stringify(extra.body).slice(0, 70));
+extra = await call('/api/skills/list', {
+  method: 'POST',
+  headers: { cookie: guestCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ args: { request: { sessionId: guestSession } } }),
+});
+t('访客自己的 session 可以读 skills', extra.body?.ok === true,
+  JSON.stringify(extra.body).slice(0, 70));
+extra = await call('/api/fileReferences/list', {
+  method: 'POST',
+  headers: { cookie: guestCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ args: { agent: { id: 's-admin' }, query: 'x' } }),
+});
+t('访客用别人的 Agent 读不了 fileReferences', extra.body?.ok === false && /访客/.test(extra.body?.error ?? ''),
+  JSON.stringify(extra.body).slice(0, 70));
+extra = await call('/api/messageFeedback/list', {
+  method: 'POST',
+  headers: { cookie: guestCookie, 'content-type': 'application/json' },
+  body: JSON.stringify({ args: { request: { sessionId: 's-admin' } } }),
+});
+t('访客用别人的 sessionId 读不了 messageFeedback', extra.body?.ok === false && /访客/.test(extra.body?.error ?? ''),
+  JSON.stringify(extra.body).slice(0, 70));
+
+// ---------- 回归：workspace/follow 帧要按归属筛 ----------
+// 全站工作区基线带 path + sessionIds，宿主对 owner principal 全放行 → 访客能看见
+// 管理员的工作区路径和 sessionId。现在插件把别人的筛掉。
+r = await asGuest('list', {});                        // 让 lastPeer 是访客的 peer
+const followFrames = [];
+for await (const frame of await gatewayStub.openWireStream('workspace/follow', { args: {} }, null, lastPeer, new AbortController().signal, null)) {
+  followFrames.push(frame);
+}
+const baseFrame = followFrames.find((f) => f?.type === 'baseline');
+const baseItems = baseFrame?.value?.items ?? [];
+t('访客的 workspace 基线里没有别人的工作区',
+  baseItems.every((i) => i.workspaceId !== 'w-secret') && baseItems.some((i) => i.workspaceId === 'w-mine'),
+  JSON.stringify(baseItems.map((i) => i.workspaceId)));
+t('访客的 workspace 基线的 sessionIds 只有自己的',
+  baseItems.every((i) => i.sessionIds.every((id) => id === guestSession)),
+  JSON.stringify(baseItems.map((i) => i.sessionIds)));
+t('访客的 workspace 归档/置顶 id 也筛掉别人的',
+  (baseFrame?.value?.archivedSessionIds ?? []).length === 0
+  && (baseFrame?.value?.pinnedSessionIds ?? []).every((id) => id === guestSession),
+  JSON.stringify(baseFrame?.value?.archivedSessionIds));
+t('别人工作区的 upsert 帧被丢掉',
+  !followFrames.some((f) => f?.type === 'upsert' && f.workspace?.workspaceId === 'w-secret'),
+  JSON.stringify(followFrames.map((f) => f?.type)));
+t('自己工作区的 upsert 帧保留且 sessionIds 已筛',
+  followFrames.some((f) => f?.type === 'upsert' && f.workspace?.workspaceId === 'w-mine'
+    && f.workspace.sessionIds.every((id) => id === guestSession)),
+  JSON.stringify(followFrames.map((f) => f?.type)));
+t('别人工作区的 remove 帧不泄露 id', !followFrames.some((f) => f?.type === 'remove'),
+  JSON.stringify(followFrames.map((f) => f?.type)));
+t('order 帧只保留自己看得到的工作区',
+  followFrames.every((f) => f?.type !== 'order' || f.workspaceIds.every((id) => id !== 'w-secret')),
+  JSON.stringify(followFrames.filter((f) => f?.type === 'order')));
+t('archived 帧筛掉别人的会话 id',
+  followFrames.every((f) => f?.type !== 'archived' || f.archivedSessionIds.every((id) => id === guestSession)),
+  JSON.stringify(followFrames.filter((f) => f?.type === 'archived')));
+t('pinned 帧筛掉别人的会话 id',
+  followFrames.every((f) => f?.type !== 'pinned' || f.pinnedSessionIds.every((id) => id === guestSession)),
+  JSON.stringify(followFrames.filter((f) => f?.type === 'pinned')));
+t('replace 帧同样筛过',
+  (followFrames.find((f) => f?.type === 'replace')?.value?.items ?? []).every((i) => i.workspaceId !== 'w-secret'),
+  JSON.stringify(followFrames.find((f) => f?.type === 'replace')?.value?.items?.map((i) => i.workspaceId)));
 
 // ---------- 回归：插件必须声明 connection 依赖 ----------
 // 曾经只声明 webServer，导致启动早期 ctx.get('connection') 是 undefined，

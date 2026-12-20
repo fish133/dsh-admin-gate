@@ -95,8 +95,12 @@ pnpm add link:/path/to/dsh-admin-gate
 
 默认名单刻意保守——这两个名单决定的是「主人身份能不能被借出去」，不该由插件替主人拍板：
 
-- **接口默认只读**：会话列表/历史、工作区文件、模型目录、技能列表、`settings/describe` 等。
+- **接口默认只读**：会话列表/历史、模型目录、技能列表、`settings/describe` 等。
   刻意**不含** `session/prompt`——一放行访客就能让 agent 干活，而 agent 是以主人身份在这台机器上跑的。
+- **默认不给文件、定时任务、作业、账号等仅主人数据**：`workspaceFiles/*`（能读工作区外任意文件）、
+  `schedule/list`（全站定时任务 + prompt 正文）、`job/*`、`fileReferences/list`、`messageFeedback/list`、
+  `account/getState` 都不在默认名单里 —— 它们在宿主自己的权限表里是 owner-only。
+  想要就自己去访客名单里加，加进去后归属层仍会按 sessionId 判"是不是你的"。
 - **工具默认只有 `web_search` / `web_fetch`**。不给 `read` / `bash` / `write`：
   `read` 能读 `~/.dsh` 里的凭据，`bash` 能跑任何命令。
 
@@ -124,6 +128,26 @@ pnpm add link:/path/to/dsh-admin-gate
 - v1 的单个 `password`、v2 的旧结构都会在读取时**自动迁移**，不用手动改
 
 ## 更新历史
+
+### v1.3.2
+- 修（安全）：**默认访客名单不再包含 owner-only 端点**。v1.3.1 默认放行的
+  `workspaceFiles/read|readBytes|list|stat|changes`（该服务文档写明"工作区外也允许读"
+  → 访客能读 `~/.dsh/.credentials.yaml` 这类任意文件）、`schedule/list`（全站定时任务 +
+  prompt 正文）、`job/list|follow`（作业输出）、`fileReferences/list`、`messageFeedback/list`、
+  `account/getState`、`pluginManager/*`、`agentPresets/*`、`cotTranslation/translate` 等
+  都被拿掉了；需要就由主人在访客名单里显式加。
+- 修：`fork` 出来的子会话没有被认领归属 —— 访客 fork 自己的对话后新 id 变"无主"，
+  访客自己读不到（无主=只有管理员可见），管理员反而能看见。现在 fork 返回的
+  sessionId 认领到 fork 它的身份名下，源对话也照常判归属。
+- 修：`skills/list`（sessionSkillCatalog）、`fileReferences/list`（sessionFileReferences）、
+  `messageFeedback/list`、`workspaceFiles/*` 这些**不在 sessionController 上**、
+  但同样按 sessionId 取数据的服务没有归属过滤。现在它们也按 sessionId 判归属。
+- 修：`workspace/follow` 是全站工作区基线（带 path/sessionIds），宿主的 `remoteAccess`
+  对 owner principal 全放行（访客的 Peer 就是 owner）。现在按归属筛掉别人的工作区、
+  sessionIds（baseline/replace/upsert/order/archived/pinned 各帧）。
+- 默认名单去掉宿主 0.2.2-rc.1 已不存在的 `session/listMetadata`。
+- 测试：gate 51 → 53、identity 50 → 71，新增默认名单、fork 归属、额外服务归属、
+  workspace 帧过滤的用例。
 
 ### v1.3.1
 - 归属包装从写死的方法名单改为覆盖 `sessionController` 全部方法；补上 v1.3 名单漏掉的

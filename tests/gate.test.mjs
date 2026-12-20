@@ -182,6 +182,21 @@ t('取 sessionId: null 不崩', sidOf(null) === undefined);
 const ownedState = { sessions: { sAdmin: 'acct:a', sOther: 'acct:b' } };
 t('同号能看到自己的两段', owns(ownedState, whoA, 'sAdmin') && !owns(ownedState, whoA, 'sOther'));
 
+// ---------- 回归: 默认访客名单不再给 owner-only 端点 ----------
+// v1.3.1 把 workspaceFiles/read（任意文件读）、schedule/list（全站任务 prompt）、
+// job/follow（作业输出）等仅主人端点放给了访客；宿主 liveshare 权限表里它们全是 owner-only。
+const defaults = mod.DEFAULT_GUEST_ENDPOINTS;
+const mustBeGone = [
+  'workspaceFiles/read', 'workspaceFiles/readBytes', 'workspaceFiles/list',
+  'workspaceFiles/stat', 'workspaceFiles/changes',
+  'schedule/list', 'job/list', 'job/follow',
+  'fileReferences/list', 'messageFeedback/list', 'account/getState',
+];
+t('默认访客名单不再有 owner-only 端点',
+  mustBeGone.every((e) => !defaults.includes(e)), mustBeGone.filter((e) => defaults.includes(e)).join(','));
+t('默认访客名单仍保留启动必问的端点',
+  ['session/list', 'session/modelCatalog', 'llm/listProviders', 'remoteAccess/follow'].every((e) => defaults.includes(e)));
+
 // ---------- 状态里 sessions 表 ----------
 t('状态有 sessions 表', typeof raw.sessions === 'object' && raw.sessions !== null);
 

@@ -102,10 +102,15 @@ Ownership lives in the state file as
 The default allowlists are deliberately conservative — they decide whether the owner's
 identity can be lent out, which is not a call the plugin should make for you:
 
-- **Read-only endpoints by default**: conversation list/history, workspace files, model
-  catalog, skill list, `settings/describe`, and so on. `session/prompt` is deliberately
-  **excluded** — allowing it lets a guest put an agent to work, and that agent runs as
-  the owner on this machine.
+- **Read-only endpoints by default**: conversation list/history, model catalog, skill
+  list, `settings/describe`, and so on. `session/prompt` is deliberately **excluded** —
+  allowing it lets a guest put an agent to work, and that agent runs as the owner on
+  this machine.
+- **Owner-only data is excluded by default**: `workspaceFiles/*` (reads any file, even
+  outside the workspace), `schedule/list` (every host task and its prompt text), `job/*`,
+  `fileReferences/list`, `messageFeedback/list`, `account/getState` and the like — all
+  owner-only in the host's own access table. Add them yourself if you want; even then the
+  ownership layer still checks the sessionId.
 - **Only `web_search` / `web_fetch` as tools.** No `read` / `bash` / `write`: `read`
   can reach credentials under `~/.dsh`, and `bash` can run anything.
 
@@ -135,6 +140,30 @@ files? Add `read`. Both are explicit choices.
 - v1's single `password` and v2's older shape are **migrated automatically** on read
 
 ## Changelog
+
+### v1.3.2
+- Security fix: **the default guest allowlist no longer contains owner-only endpoints**.
+  v1.3.1 shipped `workspaceFiles/read|readBytes|list|stat|changes` (the service docs say
+  files outside the workspace are allowed → a guest could read arbitrary files like
+  `~/.dsh/.credentials.yaml`), `schedule/list` (every host task + its prompt text),
+  `job/list|follow`, `fileReferences/list`, `messageFeedback/list`, `account/getState`,
+  `pluginManager/*`, `agentPresets/*` and `cotTranslation/translate`. All removed; add
+  them back yourself if needed.
+- Fix: sessions created by `fork` were never claimed — after a guest forked their own
+  conversation the new id was ownerless (visible to admins, invisible to the guest who
+  forked it). `fork` now claims its child session to the caller, and still checks the
+  source session's ownership.
+- Fix: services that take a sessionId but do not live on `sessionController` had no
+  ownership check — `skills/list` (`sessionSkillCatalog`), `fileReferences/list`
+  (`sessionFileReferences`), `messageFeedback/list` and `workspaceFiles/*`. They now get
+  the same sessionId ownership check.
+- Fix: `workspace/follow` is a host-wide workspace baseline with paths and sessionIds,
+  and the host's `remoteAccess` lets owner principals through (every guest Peer is an
+  owner). The stream is now filtered by ownership across baseline/replace/upsert/order/
+  archived/pinned frames.
+- Removed `session/listMetadata` from the defaults (no longer exists in host 0.2.2-rc.1).
+- Tests: gate 51 → 53, identity 50 → 71, covering the default allowlist, fork ownership,
+  extra-service ownership and workspace frame filtering.
 
 ### v1.3.1
 - Ownership wrapping now covers every `sessionController` method instead of a

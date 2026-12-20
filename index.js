@@ -73,20 +73,26 @@ const MODES = ['admin-only', 'guest', 'open'];
  *
  * 这份名单要**够页面正常启动**：前端一加载就会问会话、模型目录、插件清单、
  * 传输恢复参数，少一个就是一屏红字（"Failed to load plugins" 就是这么来的）。
+ *
+ * 但**不是所有「页面会问」的端点都能给访客**。v1.3.1 这里还放着
+ * `workspaceFiles/read`（文档写明工作区外也允许读 → 任意文件读）、
+ * `schedule/list`（全站定时任务 + prompt 正文）、`job/follow`（作业输出）、
+ * `messageFeedback/list`、`fileReferences/list`、`account/getState` 等：
+ * 它们在宿主自己的 liveshare 权限表里全是 owner-only，放到默认名单里等于
+ * 把主人身份的文件/数据送给访客。要这类能力，主人可以在设置页自己加。
  */
 const DEFAULT_GUEST_ENDPOINTS = [
   'session/list', 'session/page', 'session/follow', 'session/projections',
   'session/modelCatalog', 'session/search', 'session/attachment',
-  'session/listMetadata', 'session/canOpenWorkspacePath',
-  'workspace/follow', 'workspaceFiles/read', 'workspaceFiles/readBytes',
-  'workspaceFiles/list', 'workspaceFiles/stat', 'workspaceFiles/changes',
-  'job/list', 'job/follow', 'schedule/list', 'skills/list',
+  'session/canOpenWorkspacePath',
+  'workspace/follow',
+  'skills/list',
   'agentPresets/list', 'agentPresets/read', 'settings/describe',
-  'llm/listProviders', 'llm/listConfigurableProviders', 'fileReferences/list',
-  'messageFeedback/list', 'remoteAccess/follow', 'account/getState',
+  'llm/listProviders', 'llm/listConfigurableProviders',
+  'remoteAccess/follow',
   'pluginManager/listBundles', 'pluginManager/listPlugins',
   'pluginManager/registries', 'pluginInventory/list',
-  'cotTranslation/limits', 'cotTranslation/translate',
+  'cotTranslation/limits',
 ];
 
 /**
@@ -1367,7 +1373,14 @@ export function apply(ctx) {
           const denied = await ownerVerdict(who, endpoint, payload);
           if (denied !== undefined) throw denied;
         }
-        return originalOpen.call(this, endpoint, payload, uplink, peer, signal, control, uplinkWindow);
+        const source = await originalOpen.call(this, endpoint, payload, uplink, peer, signal, control, uplinkWindow);
+        // `workspace/follow` 是全站工作区基线（带 path 和 sessionIds），没有
+        // sessionId 可判，宿主对 owner principal 又全放行 —— 访客能看见管理员的
+        // 工作区路径与全部 sessionId。按「自己能看的 session 集合」筛掉别人的。
+        if (who !== undefined && endpoint === 'workspace/follow') {
+          return filterWorkspaceFrames(source, who);
+        }
+        return source;
       };
       ctx.effect(() => {
         gateway.openWireStream = patchedOpen;
@@ -1399,6 +1412,83 @@ export function apply(ctx) {
       return new Error(`这段对话不属于当前身份，${endpoint} 被拒绝。`);
     };
 
+    /**
+     * 过滤 `workspace/follow` 的帧：访客/别的账号只能看见自己看得到的 session，
+     * 工作区只留还有可见 session 的项。
+     *
+     * 宿主这个流按 `remoteAccess.allows()` 筛，但我们的 Peer 是 owner 身份 → 全放行。
+     * 所以得自己按 `ownsSession` 过滤 path 与 sessionIds。
+     */
+    const filterWorkspaceFrames = (source, who) => {
+      const stateNow = () => cached;
+      const visibleIds = (state, ids) => (Array.isArray(ids) ? ids : [])
+        .filter((id) => typeof id === 'string' && ownsSession(state, who, id));
+      const keepItems = (state, items) => (Array.isArray(items) ? items : [])
+        .map((item) => {
+          if (item === null || typeof item !== 'object') return item;
+          const sessionIds = visibleIds(state, item.sessionIds);
+          const next = { ...item, sessionIds };
+          if (Array.isArray(item.archivedSessionIds)) next.archivedSessionIds = visibleIds(state, item.archivedSessionIds);
+          if (Array.isArray(item.pinnedSessionIds)) next.pinnedSessionIds = visibleIds(state, item.pinnedSessionIds);
+          return next;
+        })
+        .filter((item) => item !== null && typeof item === 'object'
+          && Array.isArray(item.sessionIds) && item.sessionIds.length > 0);
+      return (async function* filtered() {
+        // 已经发出去过的工作区 id：remove/order 只提这些，别人工作区的 id 不露。
+        const delivered = new Set();
+        for await (const frame of source) {
+          const state = stateNow();
+          if (state === null || frame === null || typeof frame !== 'object') { yield frame; continue; }
+          if (frame.type === 'baseline' || frame.type === 'replace') {
+            const value = frame.value;
+            if (value === null || typeof value !== 'object') { yield frame; continue; }
+            const items = keepItems(state, value.items);
+            delivered.clear();
+            for (const item of items) if (typeof item?.workspaceId === 'string') delivered.add(item.workspaceId);
+            yield { ...frame, value: {
+              ...value,
+              items,
+              archivedSessionIds: visibleIds(state, value.archivedSessionIds),
+              pinnedSessionIds: visibleIds(state, value.pinnedSessionIds),
+            } };
+            continue;
+          }
+          if (frame.type === 'upsert') {
+            const workspace = frame.workspace;
+            if (workspace === null || typeof workspace !== 'object') { yield frame; continue; }
+            const sessionIds = visibleIds(state, workspace.sessionIds);
+            if (sessionIds.length === 0) {
+              // 整个工作区都是别人的：不发，也不记进 delivered。
+              continue;
+            }
+            if (typeof workspace.workspaceId === 'string') delivered.add(workspace.workspaceId);
+            yield { ...frame, workspace: { ...workspace, sessionIds } };
+            continue;
+          }
+          if (frame.type === 'remove') {
+            if (delivered.delete(frame.workspaceId)) yield frame;
+            continue;
+          }
+          if (frame.type === 'order') {
+            // 宿主自己的 filtered() 只认 delivered（它的是全量的），我们这里的
+            // delivered 是**过滤后**的，正好用来自我约束。
+            yield { ...frame, workspaceIds: (frame.workspaceIds ?? []).filter((id) => delivered.has(id)) };
+            continue;
+          }
+          if (frame.type === 'archived') {
+            yield { ...frame, archivedSessionIds: visibleIds(state, frame.archivedSessionIds) };
+            continue;
+          }
+          if (frame.type === 'pinned') {
+            yield { ...frame, pinnedSessionIds: visibleIds(state, frame.pinnedSessionIds) };
+            continue;
+          }
+          yield frame;
+        }
+      })();
+    };
+
     /** 认领一段对话：谁开的就记谁名下。 */
     const claimSession = async (sessionId, who) => {
       if (sessionId === undefined) return;
@@ -1427,7 +1517,7 @@ export function apply(ctx) {
       // 于是管理员乙能读甲的历史、state 和 wait 输出；名单里的
       // liveProjections / inspect 反而是不存在的。按名字抄名单，等于把
       // 宿主升级当成运气，这次就是运气用完了。
-      const special = new Set(['list', 'search', 'control', 'create']);
+      const special = new Set(['list', 'search', 'control', 'create', 'fork']);
       const filtered = ['list', 'search'];
       const originals = new Map();
 
@@ -1529,6 +1619,30 @@ export function apply(ctx) {
         };
       }
 
+      // fork 也产出一段新对话：子会话的主人是 fork 它的那个身份。
+      // v1.3.1 只给 create 认领，fork 完的新 id 成了"无主"——访客自己读不到
+      // （无主=只有管理员可见），管理员反而能看见。fork 返回的 sessionId 要认领。
+      const originalFork = sessionController.fork;
+      if (typeof originalFork === 'function') {
+        originals.set('fork', originalFork);
+        sessionController.fork = function forkOwned(...args) {
+          const who = identityOfPeer(this.ctx?.invocation?.peer);
+          if (who === undefined) return Reflect.apply(originalFork, this, args);
+          // 源对话也要判归属（通用包装被 special 跳过了，这里补回来）。
+          const verdict = ownershipGuard(who, 'fork', args);
+          if (verdict !== undefined) throw verdict;
+          const result = Reflect.apply(originalFork, this, args);
+          const done = async (value) => {
+            const id = value?.sessionId;
+            if (typeof id === 'string') {
+              try { await claimSession(id, who); } catch { /* 认领失败不该弄坏 fork */ }
+            }
+            return value;
+          };
+          return result !== null && typeof result?.then === 'function' ? result.then(done) : done(result);
+        };
+      }
+
       // 谁开的对话就记在谁名下：不然新对话永远是无主的，访客也能看见。
       const originalCreate = sessionController.create;
       if (typeof originalCreate === 'function') {
@@ -1559,6 +1673,76 @@ export function apply(ctx) {
       }, 'admin-gate: 会话归属');
     };
 
+    /**
+     * 从任意参数里抠 sessionId：请求对象、address、workspaceFileScope（或线上
+     * 传来的 workspaceFileScopeId）、Agent（.id / .sessionId）都算。
+     */
+    const sessionIdFromArgs = (args) => {
+      for (const arg of args) {
+        if (arg === null || typeof arg !== 'object') continue;
+        const id = sessionIdOf(arg);
+        if (id !== undefined) return id;
+        for (const key of ['workspaceFileScopeId', 'agentId', 'id']) {
+          if (typeof arg[key] === 'string') return arg[key];
+        }
+        // fileReferences/list 的实际参数里 Agent 在 request.agent 上。
+        const nested = arg.agent ?? arg.request ?? arg.address;
+        if (nested !== null && typeof nested === 'object') {
+          const nestedId = sessionIdOf(nested)
+            ?? (typeof nested.id === 'string' ? nested.id : undefined);
+          if (nestedId !== undefined) return nestedId;
+        }
+      }
+      return undefined;
+    };
+
+    /**
+     * 还有几个服务也「按 sessionId 取别人的数据」，但它们不在 sessionController
+     * 上，v1.3.1 的通用包装包不到：
+     *   · sessionSkillCatalog.list({ sessionId })  —— 技能目录（工作目录/预设）
+     *   · sessionFileReferences.list(agent, …)     —— 文件引用（工作目录候选）
+     *   · messageFeedback.list({ sessionId })      —— 消息反馈
+     *   · workspaceFiles.*(scope, …)               —— 文件内容（scope.sessionId）
+     * 默认名单已把这些端点从访客里拿掉，但主人可以自己加回去 —— 加回去了
+     * 也仍然要按归属判，否则「自定义名单」就是一句空话。
+     */
+    const extraServices = [
+      ['sessionSkillCatalog', ['list']],
+      ['sessionFileReferences', ['list']],
+      ['messageFeedback', ['list']],
+      ['workspaceFiles', ['read', 'readBytes', 'stat', 'list', 'changes']],
+    ];
+    const installExtraOwnership = (serviceName, methodNames) => {
+      const service = ctx.get(serviceName);
+      if (service === undefined) return;
+      const originals = new Map();
+      for (const name of methodNames) {
+        const original = service[name];
+        if (typeof original !== 'function') continue;
+        originals.set(name, original);
+        service[name] = function extraOwnedCall(...args) {
+          const who = identityOfPeer(this.ctx?.invocation?.peer);
+          if (who === undefined) return Reflect.apply(original, this, args);
+          const sessionId = sessionIdFromArgs(args);
+          if (sessionId !== undefined) {
+            const state = cached;
+            if (state !== null && !ownsSession(state, who, sessionId)) {
+              if (who.kind === 'guest') throw new Error('访客看不到管理员的对话。');
+              throw new Error(`这段对话不属于当前账号（${who.accountName ?? who.accountId ?? '未知'}）。`);
+            }
+          }
+          return Reflect.apply(original, this, args);
+        };
+      }
+      ctx.effect(() => () => {
+        for (const [name, original] of originals) {
+          if (service[name] === original) continue;
+          service[name] = original;
+        }
+        originals.clear();
+      }, `admin-gate: ${serviceName} 归属`);
+    };
+
     // 等 sessionController 就绪再装。`ctx.inject` 是 Cordis 的正规等法：
     // 服务一出现就回调，服务下线会跟着卸载。
     const ownershipFiber = ctx.inject(['sessionController'], (sessionCtx) => {
@@ -1566,6 +1750,22 @@ export function apply(ctx) {
       if (service === undefined) return;
       installOwnership(service);
     });
+    for (const [serviceName, methodNames] of extraServices) {
+      ctx.inject([serviceName], () => {
+        installExtraOwnership(serviceName, methodNames);
+      });
+    }
+    // 兜底：这些额外服务缺席时（宿主组合变了）打一行日志，别静悄悄。
+    const extraWatchdog = setTimeout(() => {
+      const missing = extraServices
+        .map(([serviceName]) => serviceName)
+        .filter((serviceName) => ctx.get(serviceName) === undefined);
+      if (missing.length > 0) {
+        console.warn('[admin-gate] 这些服务的归属层没装上（服务不存在）：%s', missing.join(', '));
+      }
+    }, 10_000);
+    if (typeof extraWatchdog.unref === 'function') extraWatchdog.unref();
+    ctx.effect(() => () => clearTimeout(extraWatchdog), 'admin-gate: 额外归属看门狗');
     // 兜底：万一这个组合里根本没有 sessionController，归属层就是没装 ——
     // 那等于所有人的对话互相可见，必须喊出来，不能安静地当没事。
     // 注意要**等一会儿**再看：启动早期它本来就不在，立刻检查只会天天误报。
@@ -1617,3 +1817,4 @@ export function apply(ctx) {
 
 // 给单元测试用（生产代码不依赖这些导出）。
 export { guestAllows, migrate, emptyState, hasAccounts, identityKey, ownsSession, sessionIdOf };
+export { DEFAULT_GUEST_ENDPOINTS };
